@@ -1,0 +1,165 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Stock {
+  id        String   @id @default(cuid())
+  ticker    String   @unique
+  name      String
+  exchange  String?
+  sector    String   @default("Technology")
+  aliases   String   @default("")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  calls  AnalystCall[]
+  prices StockPrice[]
+}
+
+model Firm {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  aliases   String   @default("")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  analysts Analyst[]
+  calls    AnalystCall[]
+}
+
+model Analyst {
+  id        String   @id @default(cuid())
+  name      String
+  firmId    String?
+  profileUrl String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  firm  Firm?         @relation(fields: [firmId], references: [id])
+  calls AnalystCall[]
+
+  @@unique([name, firmId])
+}
+
+model Source {
+  id             String       @id @default(cuid())
+  kind           String
+  url            String
+  publisher      String?
+  title          String?
+  publishedAt    DateTime?
+  accessType     String       @default("public")
+  robotsStatus   String       @default("unknown")
+  reviewStatus   String       @default("draft")
+  collectedAt    DateTime     @default(now())
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  observations RawObservation[]
+  snippets     QuoteSnippet[]
+
+  @@unique([kind, url])
+}
+
+model RawObservation {
+  id             String       @id @default(cuid())
+  sourceId       String
+  externalId     String?
+  ticker         String
+  parserVersion  String
+  confidence     Float        @default(0.5)
+  rawPayload     String
+  reviewStatus   String       @default("draft")
+  collectedAt    DateTime     @default(now())
+  createdAt      DateTime     @default(now())
+
+  source Source        @relation(fields: [sourceId], references: [id])
+  calls  AnalystCall[]
+
+  @@index([ticker, collectedAt])
+}
+
+model AnalystCall {
+  id               String       @id @default(cuid())
+  stockId          String
+  analystId        String?
+  firmId           String?
+  rawObservationId String?
+  callDate         DateTime
+  action           String?
+  rating           String?
+  priorRating      String?
+  tone             String       @default("unknown")
+  priceTarget      Float?
+  priorPriceTarget Float?
+  currency         String       @default("USD")
+  sourceUrl        String
+  reviewStatus     String       @default("draft")
+  notes            String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  stock          Stock           @relation(fields: [stockId], references: [id])
+  analyst        Analyst?        @relation(fields: [analystId], references: [id])
+  firm           Firm?           @relation(fields: [firmId], references: [id])
+  rawObservation RawObservation? @relation(fields: [rawObservationId], references: [id])
+  snippets       QuoteSnippet[]
+  score          AccuracyScore?
+
+  @@index([callDate])
+  @@index([reviewStatus])
+  @@unique([stockId, callDate, analystId, firmId, rating, action, priceTarget])
+}
+
+model QuoteSnippet {
+  id           String       @id @default(cuid())
+  sourceId     String
+  callId       String?
+  text         String
+  isParaphrase Boolean      @default(false)
+  reviewStatus String       @default("needs_quote_review")
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  source Source       @relation(fields: [sourceId], references: [id])
+  call   AnalystCall? @relation(fields: [callId], references: [id])
+}
+
+model StockPrice {
+  id       String   @id @default(cuid())
+  stockId  String
+  date     DateTime
+  open     Float?
+  high     Float
+  low      Float
+  close    Float
+  adjusted Float
+  volume   BigInt?
+  source   String   @default("fixture")
+  currency String   @default("USD")
+  sourceSymbol String?
+
+  stock Stock @relation(fields: [stockId], references: [id])
+
+  @@unique([stockId, date])
+}
+
+model AccuracyScore {
+  id                  String   @id @default(cuid())
+  callId              String   @unique
+  callDatePrice       Float
+  targetHitWithin12mo Boolean?
+  maxPrice12mo        Float?
+  minPrice12mo        Float?
+  endingPrice12mo     Float?
+  targetErrorPct      Float?
+  returnPct           Float?
+  calculatedAt        DateTime @default(now())
+
+  call AnalystCall @relation(fields: [callId], references: [id])
+}
