@@ -17,6 +17,11 @@ import type { AnalystCall, PricePoint } from "@/lib/data/types";
 import { formatMoney } from "@/lib/data/format";
 
 type ZoomKey = "1M" | "3M" | "6M" | "1Y" | "5Y" | "10Y" | "15Y" | "Max";
+type MarkerDensity = "compact" | "standard" | "detailed";
+export type ChartCall = Pick<
+  AnalystCall,
+  "callDate" | "callDatePrice" | "priceTarget" | "firm" | "analyst" | "rating" | "action" | "sourceName" | "targetHitWithin12mo" | "tone"
+>;
 
 const rangeOptions: Array<{ key: ZoomKey; months?: number; years?: number }> = [
   { key: "1M", months: 1 },
@@ -29,7 +34,7 @@ const rangeOptions: Array<{ key: ZoomKey; months?: number; years?: number }> = [
   { key: "Max" }
 ];
 
-export function StockPriceChart({ prices, calls }: { prices: PricePoint[]; calls: AnalystCall[] }) {
+export function StockPriceChart({ prices, calls }: { prices: PricePoint[]; calls: ChartCall[] }) {
   const [selectedRange, setSelectedRange] = useState<ZoomKey>("Max");
   const range = rangeOptions.find((option) => option.key === selectedRange);
   const latestDataDate = prices.at(-1)?.date;
@@ -56,7 +61,6 @@ export function StockPriceChart({ prices, calls }: { prices: PricePoint[]; calls
       rating: call.rating,
       action: call.action,
       sourceName: call.sourceName,
-      sourceUrl: call.sourceUrl,
       hit: call.targetHitWithin12mo,
       tone: call.tone
     }));
@@ -67,6 +71,8 @@ export function StockPriceChart({ prices, calls }: { prices: PricePoint[]; calls
     ...chartData.map((price) => price.close),
     ...markerData.map((call) => call.target)
   ]);
+  const xTicks = getTimeTicks(chartData, selectedRange);
+  const markerDensity = getMarkerDensity(markerData.length, selectedRange);
   const selectedRangeIndex = rangeOptions.findIndex((option) => option.key === selectedRange);
   const canZoomIn = selectedRangeIndex > 0;
   const canZoomOut = selectedRangeIndex >= 0 && selectedRangeIndex < rangeOptions.length - 1;
@@ -131,7 +137,9 @@ export function StockPriceChart({ prices, calls }: { prices: PricePoint[]; calls
             axisLine={{ stroke: "#1c1d22" }}
             tickLine={false}
             minTickGap={38}
-            tickFormatter={formatDateTick}
+            tickMargin={10}
+            ticks={xTicks}
+            tickFormatter={(value) => formatDateTick(value, selectedRange)}
           />
           <YAxis
             tick={{ fontSize: 12, fill: "#777a88" }}
@@ -142,16 +150,23 @@ export function StockPriceChart({ prices, calls }: { prices: PricePoint[]; calls
             tickFormatter={(value) => formatAxisMoney(Number(value), currency)}
           />
           <Tooltip content={<TimelineTooltip currency={currency} />} cursor={{ stroke: "#5e616e", strokeWidth: 1 }} />
-          <Line type="monotone" dataKey="close" stroke="#ffffff" strokeWidth={1.6} dot={false} activeDot={{ r: 4, fill: "#ffffff" }} />
+          <Line type="monotone" dataKey="close" stroke="#ffffff" strokeWidth={1.6} dot={false} activeDot={{ r: 4, fill: "#ffffff" }} isAnimationActive={false} />
           {latestPrice ? <ReferenceLine y={latestPrice} stroke="#cc9166" strokeDasharray="4 6" strokeOpacity={0.45} label={{ value: latestDate, fill: "#777a88", fontSize: 11 }} /> : null}
-          <Scatter name="Analyst targets" data={markerData} dataKey="target" fill="#cc9166" shape={<CallMarker />} />
+          <Scatter
+            name="Analyst targets"
+            data={markerData}
+            dataKey="target"
+            fill="#cc9166"
+            shape={(props: any) => <CallMarker {...props} density={markerDensity} />}
+            isAnimationActive={false}
+          />
           <Brush
             dataKey="date"
             height={28}
             travellerWidth={10}
             stroke="#cc9166"
             fill="#09090b"
-            tickFormatter={(value) => String(value).slice(2, 7)}
+            tickFormatter={() => ""}
           />
         </ComposedChart>
       </ResponsiveContainer>
@@ -164,10 +179,76 @@ function toTimestamp(dateKey: string) {
   return new Date(`${dateKey}T00:00:00.000Z`).getTime();
 }
 
-function formatDateTick(value: number | string) {
+function formatDateTick(value: number | string, range: ZoomKey) {
   const date = new Date(Number(value));
   if (Number.isNaN(date.getTime())) return String(value);
-  return date.toISOString().slice(0, 10);
+  const month = date.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+  if (range === "1M") return `${month} ${date.getUTCDate()}`;
+  if (range === "3M" || range === "6M" || range === "1Y") return `${month} '${String(date.getUTCFullYear()).slice(2)}`;
+  return String(date.getUTCFullYear());
+}
+
+function getTimeTicks(data: Array<{ ts: number }>, range: ZoomKey) {
+  const start = data[0]?.ts;
+  const end = data.at(-1)?.ts;
+  if (!start || !end || start >= end) return [];
+
+  if (range === "1M") return buildDayTicks(start, end, 7);
+  if (range === "3M") return buildMonthTicks(start, end, 1);
+  if (range === "6M") return buildMonthTicks(start, end, 1);
+  if (range === "1Y") return buildMonthTicks(start, end, 2);
+  if (range === "5Y") return buildYearTicks(start, end, 1);
+  return buildYearTicks(start, end, 2);
+}
+
+function buildDayTicks(start: number, end: number, stepDays: number) {
+  const ticks: number[] = [];
+  const date = new Date(start);
+  date.setUTCHours(0, 0, 0, 0);
+  while (date.getTime() <= end) {
+    if (date.getTime() >= start) ticks.push(date.getTime());
+    date.setUTCDate(date.getUTCDate() + stepDays);
+  }
+  return withEndTick(ticks, end);
+}
+
+function buildMonthTicks(start: number, end: number, stepMonths: number) {
+  const ticks: number[] = [];
+  const date = new Date(start);
+  date.setUTCDate(1);
+  date.setUTCHours(0, 0, 0, 0);
+  if (date.getTime() < start) date.setUTCMonth(date.getUTCMonth() + 1);
+  while (date.getTime() <= end) {
+    ticks.push(date.getTime());
+    date.setUTCMonth(date.getUTCMonth() + stepMonths);
+  }
+  return withEndTick(ticks, end);
+}
+
+function buildYearTicks(start: number, end: number, stepYears: number) {
+  const ticks: number[] = [];
+  const date = new Date(start);
+  date.setUTCMonth(0, 1);
+  date.setUTCHours(0, 0, 0, 0);
+  if (date.getTime() < start) date.setUTCFullYear(date.getUTCFullYear() + 1);
+  while (date.getTime() <= end) {
+    ticks.push(date.getTime());
+    date.setUTCFullYear(date.getUTCFullYear() + stepYears);
+  }
+  return withEndTick(ticks, end);
+}
+
+function withEndTick(ticks: number[], end: number) {
+  if (!ticks.length) return [end];
+  const last = ticks[ticks.length - 1];
+  if (Math.abs(end - last) > 14 * 24 * 60 * 60 * 1000) return [...ticks, end];
+  return ticks;
+}
+
+function getMarkerDensity(markerCount: number, range: ZoomKey): MarkerDensity {
+  if (markerCount > 700 || range === "10Y" || range === "15Y" || range === "Max") return "compact";
+  if (markerCount > 220 || range === "5Y") return "standard";
+  return "detailed";
 }
 
 function getPriceDomain(values: Array<number | undefined>): [number, number] {
@@ -190,16 +271,19 @@ function getRangeStartDate(dateKey: string, range?: { months?: number; years?: n
 }
 
 function CallMarker(props: any) {
-  const { cx, cy, payload } = props;
+  const { cx, cy, payload, density = "detailed" } = props;
+  const radius = density === "compact" ? 2.4 : density === "standard" ? 3.4 : 4.5;
+  const opacity = density === "compact" ? 0.62 : density === "standard" ? 0.78 : 0.92;
+  const strokeWidth = density === "compact" ? 0 : density === "standard" ? 0.8 : 1.2;
   const fill = payload?.tone === "bearish" ? "#777a88" : payload?.tone === "neutral" ? "#acafb9" : "#cc9166";
-  return <circle cx={cx} cy={cy} r={4.5} fill={fill} stroke="#ffffff" strokeWidth={1.2} opacity={0.92} />;
+  return <circle cx={cx} cy={cy} r={radius} fill={fill} stroke="#ffffff" strokeWidth={strokeWidth} opacity={opacity} />;
 }
 
 function TimelineTooltip({ active, payload, label, currency }: any) {
   if (!active || !payload?.length) return null;
   const callPayload = payload.find((item: any) => item?.payload?.firm)?.payload;
   const pricePayload = payload.find((item: any) => item?.dataKey === "close" && !item?.payload?.firm)?.value;
-  const displayDate = callPayload?.date ?? label;
+  const displayDate = callPayload?.date ?? formatDateTick(label, "1M");
   const displayPrice = callPayload?.target ?? pricePayload;
   const displayPriceLabel = callPayload ? "Target" : "Close";
 

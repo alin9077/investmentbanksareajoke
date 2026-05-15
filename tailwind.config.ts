@@ -4,6 +4,11 @@ const config: Config = {
   content: ["./app/**/*.{ts,tsx}", "./components/**/*.{ts,tsx}", "./lib/**/*.{ts,tsx}"],
   theme: {
     extend: {
+      fontFamily: {
+        sans: ["var(--font-ibm-plex-mono)"],
+        serif: ["var(--font-ibm-plex-mono)"],
+        mono: ["var(--font-ibm-plex-mono)"]
+      },
       colors: {
         ink: "#ffffff",
         paper: "#000000",

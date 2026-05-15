@@ -1,23 +1,48 @@
 import { notFound } from "next/navigation";
 import { CallsTable } from "@/components/CallsTable";
+import { IdentityBadge } from "@/components/IdentityBadge";
 import { MetricCard } from "@/components/MetricCard";
-import { StockPriceChart } from "@/components/StockPriceChart";
+import { StockPriceChart, type ChartCall } from "@/components/StockPriceChart";
 import { formatMoney } from "@/lib/data/format";
-import { getStaticCalls, getStaticPrices, getStaticStock, getStaticStockInsight, getStaticStocks, type StaticAccuracyRow } from "@/lib/data/static-site";
+import { getDbCalls, getDbPrices, getDbStock, getDbStocks, mapDbCall, mapDbPrice } from "@/lib/db/queries";
+import {
+  buildStockInsightModel,
+  type StockAccuracyRow,
+  type StockInsightModel,
+  type StockTargetRow
+} from "@/lib/intelligence/stock-model";
 
-export function generateStaticParams() {
-  return getStaticStocks().map((stock) => ({ ticker: stock.ticker }));
+export async function generateStaticParams() {
+  const stocks = await getDbStocks();
+  return stocks.map((stock) => ({ ticker: stock.ticker }));
 }
 
 export default async function StockPage({ params }: { params: Promise<{ ticker: string }> }) {
   const { ticker: rawTicker } = await params;
   const ticker = decodeURIComponent(rawTicker).toUpperCase();
-  const stock = getStaticStock(ticker);
+  const stock = await getDbStock(ticker);
   if (!stock) notFound();
 
-  const calls = getStaticCalls(stock.ticker);
-  const prices = getStaticPrices(stock.ticker);
-  const stockInsight = getStaticStockInsight(stock);
+  const [dbCalls, dbPrices, stockInsight] = await Promise.all([
+    getDbCalls(stock.ticker),
+    getDbPrices(stock.ticker),
+    buildStockInsightModel(stock.ticker)
+  ]);
+  const calls = dbCalls.map(mapDbCall);
+  const chartCalls: ChartCall[] = calls.map((call) => ({
+    callDate: call.callDate,
+    callDatePrice: call.callDatePrice,
+    priceTarget: call.priceTarget,
+    firm: call.firm,
+    analyst: call.analyst,
+    rating: call.rating,
+    action: call.action,
+    sourceName: call.sourceName,
+    targetHitWithin12mo: call.targetHitWithin12mo,
+    tone: call.tone
+  }));
+  const reviewCalls = calls.slice(0, 100);
+  const prices = dbPrices.map(mapDbPrice);
   const latestPrice = prices.at(-1);
   const scored = calls.filter((call) => call.targetHitWithin12mo !== null && call.targetHitWithin12mo !== undefined);
   const hitRate = scored.length ? Math.round((scored.filter((score) => score?.targetHitWithin12mo).length / scored.length) * 100) : 0;
@@ -41,7 +66,7 @@ export default async function StockPage({ params }: { params: Promise<{ ticker: 
         <MetricCard label="12-month hit rate" value={`${hitRate}%`} detail="Bullish/bearish calls with targets" />
       </section>
 
-      <StockPriceChart prices={prices} calls={calls} />
+      <StockPriceChart prices={prices} calls={chartCalls} />
 
       <section className="space-y-4">
         <div>
@@ -51,19 +76,145 @@ export default async function StockPage({ params }: { params: Promise<{ ticker: 
         </div>
 
         <StockSignalOverview model={stockInsight} />
+        <TargetConsensusPanel model={stockInsight} currency={latestPrice?.currency ?? "USD"} />
+        <TargetAverageLanes model={stockInsight} currency={latestPrice?.currency ?? "USD"} />
         <StockAccuracyLanes model={stockInsight} />
         <StockEvidenceTable rows={buildEvidenceRows(stockInsight)} />
       </section>
 
       <section className="space-y-3">
-        <h3 className="text-lg font-semibold text-white">Calls for review</h3>
-        <CallsTable calls={calls} />
+        <div className="flex flex-col gap-1 md:flex-row md:items-end md:justify-between">
+          <h3 className="text-lg font-semibold text-white">Calls for review</h3>
+          <p className="text-sm text-silver">
+            Showing latest {reviewCalls.length.toLocaleString()} of {calls.length.toLocaleString()} calls.
+          </p>
+        </div>
+        <CallsTable calls={reviewCalls} />
       </section>
     </div>
   );
 }
 
-function StockSignalOverview({ model }: { model: ReturnType<typeof getStaticStockInsight> }) {
+function TargetConsensusPanel({ model, currency }: { model: StockInsightModel; currency: string }) {
+  const summary = model.targetSummary;
+  return (
+    <div className="rounded-[10px] border border-line bg-charcoal p-5">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+        <div>
+          <p className="text-xs font-medium uppercase text-stone">Price target consensus</p>
+          <h4 className="mt-2 text-2xl font-semibold text-white">Average targets and dispersion</h4>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-silver">
+            Based on {summary.targetCount.toLocaleString()} {summary.sampleLabel}; compares current close to the average, median, and high-low target range.
+          </p>
+        </div>
+        <div className="rounded-full border border-line px-3 py-1 text-xs uppercase text-stone">{model.ticker}</div>
+      </div>
+
+      <div className="mt-5 grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <ConsensusStat label="Average target" value={formatNullableMoney(summary.averageTarget, currency)} />
+        <ConsensusStat label="Median target" value={formatNullableMoney(summary.medianTarget, currency)} />
+        <ConsensusStat label="Low target" value={formatNullableMoney(summary.lowTarget, currency)} />
+        <ConsensusStat label="High target" value={formatNullableMoney(summary.highTarget, currency)} />
+        <ConsensusStat label="Implied upside" value={formatNullablePct(summary.impliedUpsidePct)} tone={pctTone(summary.impliedUpsidePct)} />
+        <ConsensusStat label="Target spread" value={formatNullablePct(summary.targetSpreadPct)} />
+      </div>
+
+      <div className="mt-5 grid gap-3 md:grid-cols-3">
+        <ToneBar label="Bullish share" value={summary.bullishShare} className="bg-accent" />
+        <ToneBar label="Neutral share" value={summary.neutralShare} className="bg-silver" />
+        <ToneBar label="Bearish share" value={summary.bearishShare} className="bg-stone" />
+      </div>
+    </div>
+  );
+}
+
+function ConsensusStat({ label, value, tone = "text-white" }: { label: string; value: string; tone?: string }) {
+  return (
+    <div className="rounded-[8px] border border-line bg-obsidian px-4 py-3">
+      <div className="text-xs uppercase text-stone">{label}</div>
+      <div className={`mt-2 text-lg font-semibold ${tone}`}>{value}</div>
+    </div>
+  );
+}
+
+function ToneBar({ label, value, className }: { label: string; value: number; className: string }) {
+  return (
+    <div>
+      <div className="mb-2 flex items-center justify-between text-xs">
+        <span className="uppercase text-stone">{label}</span>
+        <span className="font-medium text-frost">{formatPct(value)}</span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-pewter">
+        <div className={`h-full ${className}`} style={{ width: `${clampPercent(value)}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function TargetAverageLanes({ model, currency }: { model: StockInsightModel; currency: string }) {
+  return (
+    <div className="grid gap-4 xl:grid-cols-2">
+      <TargetAverageTable title="Analyst target averages" rows={model.analystTargetAverages} currency={currency} mode="analyst" />
+      <TargetAverageTable title="Institution target averages" rows={model.institutionTargetAverages} currency={currency} mode="institution" />
+    </div>
+  );
+}
+
+function TargetAverageTable({ title, rows, currency, mode }: { title: string; rows: StockTargetRow[]; currency: string; mode: "analyst" | "institution" }) {
+  return (
+    <div className="overflow-hidden rounded-[10px] border border-line bg-charcoal">
+      <div className="border-b border-line px-5 py-4">
+        <div className="flex items-center justify-between gap-3">
+          <h4 className="text-lg font-semibold text-white">{title}</h4>
+          <span className="text-xs uppercase text-stone">avg target ranked</span>
+        </div>
+      </div>
+      <div className="divide-y divide-line">
+        {rows.slice(0, 6).map((row) => (
+          <TargetAverageRow key={`${title}-${row.rank}-${row.name}-${row.institution}`} row={row} currency={currency} mode={mode} />
+        ))}
+        {!rows.length ? <div className="p-5 text-sm text-silver">Not enough target data for this cut yet.</div> : null}
+      </div>
+    </div>
+  );
+}
+
+function TargetAverageRow({ row, currency, mode }: { row: StockTargetRow; currency: string; mode: "analyst" | "institution" }) {
+  const primaryIdentity = mode === "analyst" ? row.identity : row.institutionIdentity;
+  return (
+    <div className="grid gap-4 px-5 py-4 lg:grid-cols-[minmax(0,1fr)_230px] lg:items-center">
+      <div className="min-w-0">
+        <div className="flex items-center gap-3">
+          <IdentityBadge identity={primaryIdentity} shape={mode === "analyst" ? "circle" : "square"} label={identityLabel(primaryIdentity, row.name, row.institution)} />
+          <div className="min-w-0">
+            <div className="truncate font-medium text-white">{row.name}</div>
+            <div className="mt-1 flex min-w-0 items-center gap-2 text-xs text-silver">
+              {mode === "analyst" ? <IdentityBadge identity={row.institutionIdentity} size="sm" shape="square" label={`${row.institution} logo`} /> : null}
+              <span className="truncate">{row.institution}</span>
+            </div>
+          </div>
+        </div>
+        <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
+          <MetricPill label="Avg target" value={formatMoney(row.averageTarget, currency)} />
+          <MetricPill label="Median" value={formatMoney(row.medianTarget, currency)} />
+          <MetricPill label="Latest" value={`${formatMoney(row.latestTarget, currency)} · ${row.latestRating}`} />
+        </div>
+      </div>
+      <div>
+        <div className="mb-2 flex items-center justify-between text-xs">
+          <span className="uppercase text-stone">implied upside</span>
+          <span className={pctTone(row.impliedUpsidePct)}>{formatNullablePct(row.impliedUpsidePct)}</span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-xs">
+          <MetricPill label="Calls" value={row.calls.toLocaleString()} />
+          <MetricPill label="Hit rate" value={formatPct(row.hitRate)} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StockSignalOverview({ model }: { model: StockInsightModel }) {
   const panels = [
     { eyebrow: "Best analyst signal", row: model.bestAnalysts[0], mode: "right" as const },
     { eyebrow: "Weakest analyst signal", row: model.worstAnalysts[0], mode: "wrong" as const },
@@ -103,7 +254,7 @@ function StatBlock({ label, value }: { label: string; value: string }) {
   );
 }
 
-function SignalPanel({ eyebrow, row, mode }: { eyebrow: string; row?: StaticAccuracyRow; mode: "right" | "wrong" }) {
+function SignalPanel({ eyebrow, row, mode }: { eyebrow: string; row?: StockAccuracyRow; mode: "right" | "wrong" }) {
   const primaryRate = row ? (mode === "right" ? row.hitRate : row.missRate) : 0;
   const secondaryRate = row ? (mode === "right" ? row.missRate : row.hitRate) : 0;
   const badge = mode === "right" ? (primaryRate > 0 ? "best" : "best available") : primaryRate > 0 ? "weakest" : "least wrong";
@@ -112,8 +263,18 @@ function SignalPanel({ eyebrow, row, mode }: { eyebrow: string; row?: StaticAccu
       <div className="flex items-start justify-between gap-3">
         <div>
           <p className="text-xs font-medium uppercase text-stone">{eyebrow}</p>
-          <h4 className="mt-2 text-lg font-semibold text-white">{row?.name ?? "n/a"}</h4>
-          {row?.institution && row.institution !== row.name ? <p className="mt-1 text-sm text-silver">{row.institution}</p> : null}
+          <div className="mt-2 flex items-center gap-3">
+            {row ? <IdentityBadge identity={row.identity} shape={row.name === row.institution ? "square" : "circle"} label={identityLabel(row.identity, row.name, row.institution)} /> : null}
+            <div className="min-w-0">
+              <h4 className="truncate text-lg font-semibold text-white">{row?.name ?? "n/a"}</h4>
+              {row?.institution && row.institution !== row.name ? (
+                <div className="mt-1 flex items-center gap-2 text-sm text-silver">
+                  <IdentityBadge identity={row.institutionIdentity} size="sm" shape="square" label={`${row.institution} logo`} />
+                  <span className="truncate">{row.institution}</span>
+                </div>
+              ) : null}
+            </div>
+          </div>
         </div>
         <div className={`shrink-0 rounded-full border px-3 py-1 text-xs ${mode === "right" ? "border-accent text-accent" : "border-frost text-frost"}`}>
           {badge}
@@ -140,7 +301,7 @@ function SignalPanel({ eyebrow, row, mode }: { eyebrow: string; row?: StaticAccu
   );
 }
 
-function StockAccuracyLanes({ model }: { model: ReturnType<typeof getStaticStockInsight> }) {
+function StockAccuracyLanes({ model }: { model: StockInsightModel }) {
   return (
     <div className="grid gap-4 xl:grid-cols-2">
       <AccuracyLane title="Best analyst signals" rows={model.bestAnalysts} mode="right" />
@@ -151,7 +312,7 @@ function StockAccuracyLanes({ model }: { model: ReturnType<typeof getStaticStock
   );
 }
 
-function AccuracyLane({ title, rows, mode }: { title: string; rows: StaticAccuracyRow[]; mode: "right" | "wrong" }) {
+function AccuracyLane({ title, rows, mode }: { title: string; rows: StockAccuracyRow[]; mode: "right" | "wrong" }) {
   return (
     <div className="rounded-[10px] border border-line bg-charcoal">
       <div className="border-b border-line px-5 py-4">
@@ -170,16 +331,20 @@ function AccuracyLane({ title, rows, mode }: { title: string; rows: StaticAccura
   );
 }
 
-function AccuracyLaneRow({ row, mode }: { row: StaticAccuracyRow; mode: "right" | "wrong" }) {
+function AccuracyLaneRow({ row, mode }: { row: StockAccuracyRow; mode: "right" | "wrong" }) {
   const primaryRate = mode === "right" ? row.hitRate : row.missRate;
   return (
     <div className="grid gap-3 px-5 py-4 md:grid-cols-[minmax(0,1fr)_220px] md:items-center">
       <div className="min-w-0">
         <div className="flex items-center gap-3">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line text-xs text-stone">{row.rank}</div>
+          <IdentityBadge identity={row.identity} size="sm" shape={row.name === row.institution ? "square" : "circle"} label={identityLabel(row.identity, row.name, row.institution)} />
           <div className="min-w-0">
             <div className="truncate font-medium text-white">{row.name}</div>
-            <div className="truncate text-xs text-silver">{row.institution}</div>
+            <div className="mt-1 flex items-center gap-2 text-xs text-silver">
+              {row.institution !== row.name ? <IdentityBadge identity={row.institutionIdentity} size="sm" shape="square" label={`${row.institution} logo`} /> : null}
+              <span className="truncate">{row.institution}</span>
+            </div>
           </div>
         </div>
         <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
@@ -256,7 +421,7 @@ type EvidenceRow = {
   worstCall?: string;
 };
 
-function buildEvidenceRows(model: ReturnType<typeof getStaticStockInsight>): EvidenceRow[] {
+function buildEvidenceRows(model: StockInsightModel): EvidenceRow[] {
   return [
     evidenceRow("Best analyst", model.bestAnalysts[0], "right"),
     evidenceRow("Weakest analyst", model.worstAnalysts[0], "wrong"),
@@ -265,7 +430,7 @@ function buildEvidenceRows(model: ReturnType<typeof getStaticStockInsight>): Evi
   ].filter((row): row is EvidenceRow => Boolean(row));
 }
 
-function evidenceRow(signal: string, row: StaticAccuracyRow | undefined, mode: "right" | "wrong"): EvidenceRow | null {
+function evidenceRow(signal: string, row: StockAccuracyRow | undefined, mode: "right" | "wrong"): EvidenceRow | null {
   if (!row) return null;
   return {
     signal,
@@ -287,6 +452,25 @@ function formatNumber(value: number) {
 
 function formatSignedNumber(value: number) {
   return `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
+}
+
+function formatNullableMoney(value: number | null, currency: string) {
+  return value === null ? "n/a" : formatMoney(value, currency);
+}
+
+function formatNullablePct(value: number | null) {
+  return value === null ? "n/a" : `${formatSignedNumber(value)}%`;
+}
+
+function pctTone(value: number | null) {
+  if (value === null) return "text-silver";
+  return value >= 0 ? "text-accent" : "text-frost";
+}
+
+function identityLabel(identity: { imageKind: "photo" | "logo" | "fallback" }, name: string, institution?: string) {
+  if (identity.imageKind === "photo") return `${name} profile image`;
+  if (identity.imageKind === "logo") return institution && institution !== name ? `${name} ${institution} logo` : `${name} logo`;
+  return `${name} initials`;
 }
 
 function clampPercent(value: number) {
